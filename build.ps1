@@ -1,13 +1,23 @@
-# Builds bin\Headroom.exe (64 bit) with Windhawk's Clang.
+# Builds bin\Headroom.exe (64 bit) with an LLVM MinGW toolchain
+# (winget install MartinStorsjo.LLVM-MinGW.UCRT).
 #   .\build.ps1          build; a running copy is closed first
 #   .\build.ps1 -Run     build, then start it
 #   .\build.ps1 -Check   syntax and warnings only
+# The compiler is taken from $env:HEADROOM_CLANG, else the winget install, else clang++ on the PATH.
 param([switch]$Check, [switch]$Run)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$clang = 'C:\Program Files\Windhawk\Compiler\bin\clang++.exe'
-if (-not (Test-Path $clang)) { throw "Windhawk's compiler not found: $clang" }
+$clang = $env:HEADROOM_CLANG
+if (-not $clang) {
+    $clang = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW.*\*\bin\clang++.exe" -ErrorAction SilentlyContinue |
+             Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+}
+if (-not $clang) { $clang = (Get-Command clang++ -ErrorAction SilentlyContinue).Source }
+if (-not $clang -or -not (Test-Path $clang)) {
+    throw 'No LLVM MinGW compiler found: winget install MartinStorsjo.LLVM-MinGW.UCRT, or set HEADROOM_CLANG'
+}
+$windres = Join-Path (Split-Path $clang) 'llvm-windres.exe'
 
 $out = Join-Path $root 'bin'
 New-Item -ItemType Directory -Force $out | Out-Null
@@ -43,12 +53,17 @@ if ($running) {
 $res = Join-Path $out 'app.res'
 $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter rc.exe -ErrorAction SilentlyContinue |
       Where-Object { $_.FullName -like '*\x64\*' } | Sort-Object FullName -Descending | Select-Object -First 1
+if (Test-Path $res) { Remove-Item $res }
+$global:LASTEXITCODE = 0
+Push-Location (Join-Path $root 'src')
 if ($rc) {
-    Push-Location (Join-Path $root 'src')
     & $rc.FullName /nologo "/fo$res" 'app.rc'
-    Pop-Location
-    if ($LASTEXITCODE -ne 0) { throw 'rc.exe failed' }
+} elseif (Test-Path $windres) {
+    # Without the Windows SDK: the toolchain's own resource compiler.
+    & $windres -O coff -i 'app.rc' -o $res
 }
+Pop-Location
+if ($LASTEXITCODE -ne 0) { throw 'compiling the resources failed' }
 
 $link = @('-Os', '-s', '-static', '-mwindows', '-municode',
           '-lole32', '-lshell32', '-lgdi32', '-luser32', '-ldwmapi', '-ladvapi32', '-lmsimg32',
@@ -58,5 +73,5 @@ $extra = @()
 if (Test-Path $res) { $extra += $res }
 & $clang @common @link $src @extra '-o' $exe
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-"{0}  {1:N0} KB" -f $exe, ((Get-Item $exe).Length / 1KB)
+"{0}  {1:N0} KB  ({2})" -f $exe, ((Get-Item $exe).Length / 1KB), $clang
 if ($Run) { Start-Process $exe }

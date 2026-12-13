@@ -8860,15 +8860,37 @@ inline float RunBiquad(Biquad& filter, int channel, float x) {
     return y;
 }
 
-// Up to 80% of full scale samples pass unchanged; above, a soft knee bends
-// them towards full scale instead of clipping.
-inline float SoftLimit(float sample) {
-    constexpr float knee = 0.8f;
-    float magnitude = std::fabs(sample);
-    if (magnitude <= knee) return sample;
-    float bent = knee + (1.0f - knee) * std::tanh((magnitude - knee) / (1.0f - knee));
-    return sample < 0.0f ? -bent : bent;
-}
+// Keeps a stereo frame under the ceiling by turning both channels and all
+// frequencies down together, at once when a peak comes and slowly back up.
+// Bending each sample instead (a soft clipper) crushes everything that rides
+// on a boosted bass, so a raised bass made the whole app sound quieter.
+struct PeakLimiter {
+    static constexpr float threshold = 0.97f;  // About -0.3 dB below full scale.
+    float gain = 1.0f;
+    float release = 0.0f;
+    int hold = 0, holdLeft = 0;
+
+    void Configure(double rate) {
+        release = static_cast<float>(1.0 - std::exp(-1.0 / (0.15 * rate)));  // 150 ms.
+        hold = static_cast<int>(0.01 * rate);  // 10 ms: half a wave of 50 Hz, so a bass does not make it pump.
+    }
+
+    void Apply(float* frame, float ceiling) {
+        float peak = std::max(std::fabs(frame[0]), std::fabs(frame[1])) / ceiling;
+        float needed = peak > threshold ? threshold / peak : 1.0f;
+        if (needed < gain) {
+            gain = needed;
+            holdLeft = hold;
+        } else if (holdLeft > 0) {
+            --holdLeft;
+        } else {
+            gain = std::min(needed, gain + release * (1.0f - gain));
+        }
+        for (int channel = 0; channel < 2; ++channel) {
+            frame[channel] = std::clamp(frame[channel] * gain, -ceiling, ceiling);
+        }
+    }
+};
 
 struct FxChain {
     Biquad bands[EQ_FILTERS];
@@ -8878,6 +8900,7 @@ struct FxChain {
     // has room to be louder before anything clips.
     float ceiling = 1.0f;
     float preamp = 1.0f;  // Headroom for boosted bands, like a preamp.
+    PeakLimiter limiter;
 
     // Loudness equalization: a slow level follower that steers a gain
     // towards a target level, quickly down and, by the release time, up.
@@ -8915,9 +8938,10 @@ struct FxChain {
             delayPosition = 0;
         }
         DesignEqualizerFilters(bands, settings.eq, rate);
-        // No preamp: a boosted band only makes that band louder. The soft
-        // limiter (or LoudMax) catches the peaks.
+        // No preamp: a boosted band only makes that band louder. The limiter
+        // (or LoudMax) catches the peaks.
         preamp = 1.0f;
+        limiter.Configure(rate);
     }
 
     // Interleaved stereo. Without `limit`, LoudMax limits after this.
@@ -8940,15 +8964,18 @@ struct FxChain {
                 }
             }
             float frameLevel = leveling ? level * levelGain : level;
+            float frame[2];
             for (int channel = 0; channel < 2; ++channel) {
                 float x = samples[i * 2 + channel];
                 if (lookahead) std::swap(x, delay[delayPosition * 2 + channel]);
                 for (auto& band : bands) {
                     if (band.active) x = RunBiquad(band, channel, x);
                 }
-                samples[i * 2 + channel] =
-                    limit ? SoftLimit(x * frameLevel / ceiling) * ceiling : x * frameLevel;
+                frame[channel] = x * frameLevel;
             }
+            if (limit) limiter.Apply(frame, ceiling);
+            samples[i * 2] = frame[0];
+            samples[i * 2 + 1] = frame[1];
             if (lookahead && ++delayPosition >= lookahead) delayPosition = 0;
         }
     }
@@ -8957,15 +8984,18 @@ struct FxChain {
     Biquad deviceBands[EQ_FILTERS];
     bool deviceEq = false;
     float deviceGain = 1.0f;
+    PeakLimiter deviceLimiter;
 
     void ConfigureDevice(const EqualizerState& eq, const DeviceGain& gain, double rate) {
         deviceGain = DeviceGainActive(gain) ? static_cast<float>(std::pow(10.0, gain.tenths / 200.0)) : 1.0f;
         deviceEq = DesignEqualizerFilters(deviceBands, eq, rate) > 0;
+        deviceLimiter.Configure(rate);
     }
 
     // Interleaved stereo. Without `limit`, LoudMax limits after this.
     void ProcessDevice(float* samples, size_t frames, bool limit) {
         for (size_t i = 0; i < frames; ++i) {
+            float frame[2];
             for (int channel = 0; channel < 2; ++channel) {
                 float x = samples[i * 2 + channel];
                 if (deviceEq) {
@@ -8973,9 +9003,11 @@ struct FxChain {
                         if (band.active) x = RunBiquad(band, channel, x);
                     }
                 }
-                x *= deviceGain;
-                samples[i * 2 + channel] = limit ? SoftLimit(x / ceiling) * ceiling : x;
+                frame[channel] = x * deviceGain;
             }
+            if (limit) deviceLimiter.Apply(frame, ceiling);
+            samples[i * 2] = frame[0];
+            samples[i * 2 + 1] = frame[1];
         }
     }
 };

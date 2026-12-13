@@ -101,8 +101,9 @@ can; it is a separate program, and Headroom does not change Explorer itself.
 
 ## Building
 
-Plain Win32 / GDI+ / COM in C++23. `build.ps1` builds with an LLVM MinGW toolchain (it uses the compiler that ships
-with Windhawk; change the path at the top) and the Windows SDK resource compiler. `build.sh` does the same with MSYS2's
+Plain Win32 / GDI+ / COM in C++23. `build.ps1` builds with an LLVM MinGW toolchain
+(`winget install MartinStorsjo.LLVM-MinGW.UCRT`, or set `HEADROOM_CLANG`) and the Windows SDK resource compiler, if
+there is one. `build.sh` does the same with MSYS2's
 CLANG64 and is what the GitHub workflow uses. Measurement tools for the engine's delay are in `tests/`.
 
 ## Credits and license
