@@ -8945,8 +8945,10 @@ struct FxChain {
     // The level is judged without the deep bass, so rumble and explosions do not turn everything down.
     Biquad detectFilter;
     // Peaks: a shot that would come out above this is turned down before it arrives (it is seen
-    // `lookahead` early), so its start is never played with the boost meant for footsteps.
-    float peakCeiling = 1e9f, peakGain = 1.0f, peakRelease = 0.0f;
+    // `lookahead` early), so its start is never played with the boost meant for footsteps. `peakCap` is the
+    // most gain a sample may get; it is an upper bound, not a factor on top of the level, so once the level
+    // has come down by itself the cap no longer turns a volley down twice.
+    float peakCeiling = 1e9f, peakCap = 1e6f, peakRelease = 1.0f;
     size_t peakHold = 0, peakHoldLeft = 0;
     // Footstep focus: less deep bass, more of the range footsteps are in.
     bool focus = false;
@@ -8975,10 +8977,12 @@ struct FxChain {
             delayPosition = 0;
         }
         DesignHighPass(detectFilter, rate, 150.0, 0.707);
-        // The more the loud sounds may be turned down, the lower the ceiling for peaks: from far above full
-        // scale (off) with no reduction to 6 dB above the target with 24 dB.
-        peakCeiling = static_cast<float>(std::pow(10.0, (targetDb + 30.0f + lowestDb) / 20.0));
-        peakRelease = coefficient(seconds(std::min(v[2], 150.0)));
+        // The more the loud sounds may be turned down, the lower the ceiling for peaks: above full scale (off)
+        // with no reduction, 6 dB above the target from 18 dB on. Lower would catch the peaks of raised
+        // footsteps too.
+        peakCeiling = static_cast<float>(std::pow(10.0, (targetDb + std::max(24.0f + lowestDb, 6.0f)) / 20.0));
+        // The cap rises by 20 dB in the recovery time (at most 150 ms).
+        peakRelease = static_cast<float>(std::pow(10.0, 1.0 / (seconds(std::min(v[2], 150.0)) * rate)));
         peakHold = lookahead + static_cast<size_t>(0.005 * rate);
         focus = leveling && settings.loudness.focus;
         DesignShelf(focusBands[0], rate, 150.0, focus ? -6.0 : 0.0, 0.707, false);
@@ -9009,18 +9013,18 @@ struct FxChain {
                     levelGain = std::pow(10.0f, levelDb / 20.0f);
                 }
                 // This sample comes out `lookahead` later: the gain is down before it gets there.
-                float predicted = std::max(std::fabs(l), std::fabs(r)) * level * levelGain;
-                float needed = predicted > peakCeiling ? peakCeiling / predicted : 1.0f;
-                if (needed < peakGain) {
-                    peakGain = needed;
+                float peak = std::max(std::fabs(l), std::fabs(r));
+                float cap = peak > 1e-6f ? peakCeiling / peak : 1e6f;
+                if (cap < peakCap) {
+                    peakCap = cap;
                     peakHoldLeft = peakHold;
                 } else if (peakHoldLeft > 0) {
                     --peakHoldLeft;
                 } else {
-                    peakGain = std::min(needed, peakGain + peakRelease * (1.0f - peakGain));
+                    peakCap = std::min({cap, peakCap * peakRelease, 1e6f});
                 }
             }
-            float frameLevel = leveling ? level * levelGain * peakGain : level;
+            float frameLevel = leveling ? std::min(level * levelGain, peakCap) : level;
             float frame[2];
             for (int channel = 0; channel < 2; ++channel) {
                 float x = samples[i * 2 + channel];
@@ -10716,8 +10720,8 @@ const wchar_t* EqInfoText(int control) {
         L"How far quiet sounds such as footsteps are raised, in dB. 12-15 dB brings footsteps up "
         L"clearly; more also raises background noise. 0 only turns loud sounds down.",
         L"How far loud sounds such as shots and explosions are turned down, in dB. The higher, the "
-        L"closer shots come to the level of footsteps: at 18 dB they are only a little louder, at "
-        L"24 dB about as loud. Their start is caught too, before it reaches you.",
+        L"closer shots come to the level of footsteps: from 18 dB on they are only a few dB louder. "
+        L"Their start is caught too, before it reaches you, and a volley stays at one volume.",
         L"How fast the volume comes back after a loud sound. 150-250 ms: footsteps right after a "
         L"volley are heard at once, but it may pump. 1-3 s: smooth, for films and music.",
         L"Turns the deep bass down by 6 dB and raises the range footsteps are in (around 3.5 kHz) by "

@@ -137,9 +137,65 @@ void Run(const char* label, const LoudnessState& loudness) {
            label, calm, calmIn, after, shotLevel, shotIn, shotPeak, shotLevel - calm);
 }
 
+// Automatic fire: 20 shots, 90 ms apart, after two seconds of quiet. Prints how loud each shot comes out, so a
+// volume that goes down at the start and up again while it goes on shows.
+void Volley(const char* label, const LoudnessState& loudness, const EqualizerState& eq) {
+    std::mt19937 random(11);
+    std::uniform_real_distribution<float> noise(-1.0f, 1.0f);
+    std::vector<float> in(FRAMES * 2, 0.0f);
+    std::vector<Event> shots;
+    for (int shot = 0; shot < 20; ++shot) {
+        size_t at = static_cast<size_t>((2.0 + shot * 0.09) * RATE);
+        size_t length = static_cast<size_t>(0.09 * RATE);
+        for (size_t i = 0; i < length && at + i < FRAMES; ++i) {
+            float t = static_cast<float>(i) / static_cast<float>(RATE);
+            float value = 0.55f * std::exp(-t / 0.018f) * noise(random) +
+                          0.4f * std::sin(2.0f * 3.14159265f * 60.0f * t) * std::exp(-t / 0.04f);
+            in[(at + i) * 2] += value;
+            in[(at + i) * 2 + 1] += value;
+        }
+        shots.push_back({at, length});
+    }
+    for (auto& sample : in) sample += 0.0007f * noise(random);
+    std::vector<float> out = in;
+    FxSettings settings;
+    settings.loudness = loudness;
+    settings.eq = eq;
+    FxChain chain;
+    chain.Configure(settings, RATE);
+    for (size_t at = 0; at < FRAMES; at += 480) {
+        chain.Process(out.data() + at * 2, std::min<size_t>(480, FRAMES - at), true);
+    }
+    size_t shift = loudness.on ? chain.lookahead : 0;
+    printf("%-26s each shot, dB:", label);
+    for (const Event& shot : shots) printf(" %5.1f", EventDb(out, shot, shift) - EventDb(in, shot, 0));
+    printf("\n");
+}
+
 }  // namespace test
 
 int main() {
+#ifdef HAS_SIMPLE_CUSTOM
+    {
+        // The settings of the user's game: up 22, down 18, recovery 250 ms, and Basic with bass +7 and treble +6.
+        LoudnessState game;
+        game.on = true;
+        game.release = 4;
+        const double values[LOUD_PARAMS] = {8, 3, 250, 18, 22, -20, 2, -60};
+        std::copy(values, values + LOUD_PARAMS, game.custom);
+        EqualizerState eq;
+        eq.on = true;
+        eq.bands = 3;
+        eq.gains[0] = 70;
+        eq.gains[2] = 60;
+        test::Volley("Game 22/18/250 + EQ", game, eq);
+        test::Volley("Game 22/18/250, no EQ", game, EqualizerState{});
+        LoudnessState comp;
+        comp.on = true;
+        comp.release = 5;
+        test::Volley("Comp", comp, EqualizerState{});
+    }
+#endif
     LoudnessState off;
     test::Run("off", off);
     struct Mode { const char* label; int release; };
