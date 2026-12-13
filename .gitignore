@@ -5,3 +5,4 @@ tools/
 installer/Output/
 reference/
 tests/eqlayers_test.cpp
+tests/loudness_test.cpp

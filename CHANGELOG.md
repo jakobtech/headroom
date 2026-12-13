@@ -11,6 +11,13 @@ git switch -c back-to-alpha1 v2.1.0-alpha1   # continue from there
 git revert <commit>             # undo one change, keep the history
 ```
 
+## Not released yet
+- The equalizer no longer makes an app quieter: a limiter that turns the sound down evenly replaces the soft clipper, which flattened everything riding on a boosted bass.
+- Loudness equalization: after a loud moment the volume comes back even when it gets quiet (it used to stay turned down, so footsteps after shots were quiet). The start of a shot is turned down before it arrives, and deep bass no longer steers the level.
+- Loudness equalization, Custom: three sliders (quiet sounds up, loud sounds down, recovery) instead of eight values; presets keep working.
+- Footstep focus: less deep bass and more of the range footsteps are in, while loudness equalization is on.
+- `build.ps1` finds an LLVM MinGW toolchain (winget) and no longer needs Windhawk; `tests/make_loudness_test.ps1` measures the loudness equalization with made-up footsteps and shots.
+
 ## 2.1.0-alpha8
 - Settings: *LoudMax* On/Off. Off hides LoudMax in the effects of apps and outputs and does not use it, even when it is installed.
 - The note about the delay under the equalizer and effects panels is gone.

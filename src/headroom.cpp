@@ -8133,7 +8133,6 @@ constexpr LoudParam LOUD_PARAM[LOUD_PARAMS] = {
     {L"Look-ahead", 0, 20, false, 0},        // The sound waits, so the gain is ahead of it.
     {L"Silence gate", -70, -30, false, 1},   // Below this the gain holds.
 };
-constexpr double LOUD_ULTRA[LOUD_PARAMS] = {12, 8, 250, 12, 12, -18, 4, -50};
 constexpr double LOUD_MODES[6][LOUD_PARAMS] = {
     {400, 100, 500, 6, 12, -18, 0, -50},   // 0 short
     {400, 100, 2000, 6, 12, -18, 0, -50},  // 1 medium
@@ -8150,7 +8149,19 @@ struct LoudnessState {
     bool on = false;
     int release = 1;  // 0 short, 1 medium, 2 long, 3 ultra short, 4 custom, 5 competitive.
     double custom[LOUD_PARAMS] = {12, 8, 250, 12, 12, -18, 4, -50};
+    bool focus = false;  // Footstep focus: less deep bass, more of the range footsteps are in.
 };
+
+// Custom is set with three values: how far quiet sounds come up, how far loud ones go down, and how
+// fast it recovers. The rest follows from them.
+void NormalizeLoudCustom(double* v) {
+    double recovery = v[2];
+    v[0] = std::clamp(std::round(recovery / 30.0), 4.0, 100.0);              // Level window.
+    v[1] = std::clamp(std::round(recovery / 90.0 * 2.0) / 2.0, 1.0, 33.0);  // Reaction time.
+    v[5] = -20;  // Target level.
+    v[6] = 2;    // Look-ahead, ms.
+    v[7] = -60;  // Silence gate.
+}
 
 LoudnessState LoadLoudness(const std::wstring& exe) {
     LoudnessState state;
@@ -8172,6 +8183,8 @@ LoudnessState LoadLoudness(const std::wstring& exe) {
             list = end;
             if (*list != L',') break;
         }
+        // "...;focus" after the values.
+        if (list && *list == L';') state.focus = list[1] == L'1';
     }
     return state;
 }
@@ -8183,6 +8196,7 @@ void SaveLoudness(const std::wstring& exe, const LoudnessState& state) {
         swprintf_s(number, L"%g", state.custom[i]);
         value += (i == 0 ? L";" : L",") + std::wstring(number);
     }
+    value += state.focus ? L";1" : L";0";
     Wh_SetStringValue((L"loud_v1:" + exe).c_str(), value.c_str());
 }
 
@@ -8667,6 +8681,20 @@ void DesignShelf(Biquad& filter, double rate, double frequency, double gainDb, d
     filter.a2 = static_cast<float>(((a + 1) + sign * (a - 1) * cosine - root) / a0);
 }
 
+// A high-pass from the same cookbook, always on.
+void DesignHighPass(Biquad& filter, double rate, double frequency, double q) {
+    double w0 = 2.0 * 3.14159265358979323846 * frequency / rate;
+    double alpha = std::sin(w0) / (2.0 * q);
+    double cosine = std::cos(w0);
+    double a0 = 1.0 + alpha;
+    filter.b0 = static_cast<float>((1.0 + cosine) / 2.0 / a0);
+    filter.b1 = static_cast<float>(-(1.0 + cosine) / a0);
+    filter.b2 = filter.b0;
+    filter.a1 = static_cast<float>(-2.0 * cosine / a0);
+    filter.a2 = static_cast<float>((1.0 - alpha) / a0);
+    filter.active = true;
+}
+
 // One band of a layout: shelves at the ends of the bass/mids/treble layout,
 // peaks everywhere else.
 void DesignBand(Biquad& filter, double rate, const EqLayout& layout, int band, double gainDb) {
@@ -8910,10 +8938,19 @@ struct FxChain {
     float lowestDb = -6.0f;       // How far it may turn the app down.
     float highestDb = 12.0f;      // ... and up.
     float targetDb = -18.0f;      // RMS level it aims at.
-    float gateLevel = 1e-5f;      // Mean square below which the gain holds.
+    float gateLevel = 1e-5f;      // Below this mean square the sound counts as silence: no more boost.
     size_t lookahead = 0;         // Ultra short: the sound waits a few ms for the gain.
     size_t delayPosition = 0;
     std::vector<float> delay;
+    // The level is judged without the deep bass, so rumble and explosions do not turn everything down.
+    Biquad detectFilter;
+    // Peaks: a shot that would come out above this is turned down before it arrives (it is seen
+    // `lookahead` early), so its start is never played with the boost meant for footsteps.
+    float peakCeiling = 1e9f, peakGain = 1.0f, peakRelease = 0.0f;
+    size_t peakHold = 0, peakHoldLeft = 0;
+    // Footstep focus: less deep bass, more of the range footsteps are in.
+    bool focus = false;
+    Biquad focusBands[2];
 
     void Configure(const FxSettings& settings, double rate) {
         gain = settings.gain;
@@ -8937,6 +8974,15 @@ struct FxChain {
             delay.assign(wanted * 2, 0.0f);
             delayPosition = 0;
         }
+        DesignHighPass(detectFilter, rate, 150.0, 0.707);
+        // The more the loud sounds may be turned down, the lower the ceiling for peaks: from far above full
+        // scale (off) with no reduction to 6 dB above the target with 24 dB.
+        peakCeiling = static_cast<float>(std::pow(10.0, (targetDb + 30.0f + lowestDb) / 20.0));
+        peakRelease = coefficient(seconds(std::min(v[2], 150.0)));
+        peakHold = lookahead + static_cast<size_t>(0.005 * rate);
+        focus = leveling && settings.loudness.focus;
+        DesignShelf(focusBands[0], rate, 150.0, focus ? -6.0 : 0.0, 0.707, false);
+        DesignPeak(focusBands[1], rate, 3500.0, focus ? 6.0 : 0.0, 0.9);
         DesignEqualizerFilters(bands, settings.eq, rate);
         // No preamp: a boosted band only makes that band louder. The limiter
         // (or LoudMax) catches the peaks.
@@ -8949,27 +8995,43 @@ struct FxChain {
         float level = gain * preamp;
         for (size_t i = 0; i < frames; ++i) {
             if (leveling) {
-                // Aims at the target RMS level, within the allowed reduction and
-                // boost; below the gate (silence) the gain holds.
+                // Aims at the target RMS level, within the allowed reduction and boost. Silence counts as
+                // the gate's level: the gain still recovers after a loud moment (it used to hold, so
+                // footsteps after shots stayed turned down), but hiss is not raised beyond that.
                 float l = samples[i * 2], r = samples[i * 2 + 1];
-                meanSquare += detect * ((l * l + r * r) * 0.5f - meanSquare);
+                float hl = RunBiquad(detectFilter, 0, l), hr = RunBiquad(detectFilter, 1, r);
+                meanSquare += detect * ((hl * hl + hr * hr) * 0.5f - meanSquare);
                 if ((i & 31) == 0) {
-                    if (meanSquare > gateLevel) {
-                        float target = std::clamp(targetDb - 10.0f * std::log10(meanSquare),
-                                                  lowestDb, highestDb);
-                        float step = (target < levelDb ? attack : release) * 32.0f;
-                        levelDb += std::min(step, 1.0f) * (target - levelDb);
-                    }
+                    float measured = std::max(meanSquare, gateLevel);
+                    float target = std::clamp(targetDb - 10.0f * std::log10(measured), lowestDb, highestDb);
+                    float step = (target < levelDb ? attack : release) * 32.0f;
+                    levelDb += std::min(step, 1.0f) * (target - levelDb);
                     levelGain = std::pow(10.0f, levelDb / 20.0f);
                 }
+                // This sample comes out `lookahead` later: the gain is down before it gets there.
+                float predicted = std::max(std::fabs(l), std::fabs(r)) * level * levelGain;
+                float needed = predicted > peakCeiling ? peakCeiling / predicted : 1.0f;
+                if (needed < peakGain) {
+                    peakGain = needed;
+                    peakHoldLeft = peakHold;
+                } else if (peakHoldLeft > 0) {
+                    --peakHoldLeft;
+                } else {
+                    peakGain = std::min(needed, peakGain + peakRelease * (1.0f - peakGain));
+                }
             }
-            float frameLevel = leveling ? level * levelGain : level;
+            float frameLevel = leveling ? level * levelGain * peakGain : level;
             float frame[2];
             for (int channel = 0; channel < 2; ++channel) {
                 float x = samples[i * 2 + channel];
                 if (lookahead) std::swap(x, delay[delayPosition * 2 + channel]);
                 for (auto& band : bands) {
                     if (band.active) x = RunBiquad(band, channel, x);
+                }
+                if (focus) {
+                    for (auto& band : focusBands) {
+                        if (band.active) x = RunBiquad(band, channel, x);
+                    }
                 }
                 frame[channel] = x * frameLevel;
             }
@@ -10491,6 +10553,14 @@ enum EqControl {
     EQ_SYNC_TEST, EQ_MIRROR_SLIDER, EQ_SYNC_NUDGE_FIRST, EQ_SYNC_NUDGE_END = EQ_SYNC_NUDGE_FIRST + 5,
     EQ_INFO_LOUDMAX, EQ_INFO_LOUDNESS, EQ_INFO_CHANNELS, EQ_INFO_GAIN, EQ_INFO_MONITOR, EQ_INFO_FIRST,
 };
+// Custom loudness shows three sliders (quiet sounds up, loud sounds down, recovery); the switch for the
+// footstep focus and its (i) mark take the places after them.
+constexpr int LOUD_ROWS = 3;
+constexpr int EQ_FOCUS_TOGGLE = EQ_EXPERT_FIRST + LOUD_ROWS;
+constexpr int EQ_INFO_FOCUS = EQ_INFO_FIRST + LOUD_ROWS;
+static_assert(LOUD_ROWS < LOUD_PARAMS);
+constexpr int LOUD_ROW_PARAM[LOUD_ROWS] = {4, 3, 2};  // Max. boost, max. reduction, recovery time.
+constexpr PCWSTR LOUD_ROW_NAME[LOUD_ROWS] = {L"Quiet sounds up", L"Loud sounds down", L"Recovery"};
 
 // Where everything sits, for the current page.
 struct EqGeometry {
@@ -10501,7 +10571,7 @@ struct EqGeometry {
     RECT loudMaxRow, loudMaxSettings, loudMaxToggle;
     RECT loudnessRow, loudnessToggle, release[6];
     RECT expertHeader, expertReset, expert[LOUD_PARAMS];
-    RECT loudCaption, loudPresets;
+    RECT loudCaption, loudPresets, focusName, focusToggle;
     RECT infoLoudMax, infoLoudness, info[LOUD_PARAMS];  // The (i) marks.
     RECT channelsRow, channelsToggle, infoChannels, channelCaption, channelChip[SURROUND_CHANNELS];
     RECT gainRow, gainToggle, infoGain, gainValue, gainTrack, gainNote;
@@ -10571,7 +10641,7 @@ EqGeometry EqMeasure(int width) {
         }
         if (!g_eq.app.empty()) {
             bool custom = g_eq.loudness.release == 4;
-            int rowHeight = Scale(100) + (custom ? Scale(44 + 26 + 30 * LOUD_PARAMS + 10) : 0);
+            int rowHeight = Scale(132) + (custom ? Scale(44 + 26 + 30 * LOUD_ROWS + 10) : 0);
             at.loudnessRow = {Scale(12), y, width - Scale(12), y + rowHeight};
             at.loudCaption = {Scale(28), y + Scale(38), width - Scale(28), y + Scale(56)};
             int top = y + Scale(58);
@@ -10585,13 +10655,19 @@ EqGeometry EqMeasure(int width) {
                                  middle + Scale(10)};
             at.infoLoudness = {at.loudnessToggle.left - Scale(30), middle - Scale(9),
                                at.loudnessToggle.left - Scale(12), middle + Scale(9)};
+            // Footstep focus: a name, its (i) mark and a switch, under the speeds.
+            int focusMiddle = y + Scale(112);
+            at.focusToggle = {width - Scale(66), focusMiddle - Scale(10), width - Scale(26), focusMiddle + Scale(10)};
+            at.focusName = {Scale(28), focusMiddle - Scale(14), Scale(28) + Scale(120), focusMiddle + Scale(14)};
+            at.info[LOUD_ROWS] = {at.focusName.right + Scale(4), focusMiddle - Scale(9), at.focusName.right + Scale(22),
+                                  focusMiddle + Scale(9)};
             if (custom) {
-                int presetTop = y + Scale(100);
+                int presetTop = y + Scale(132);
                 at.loudPresets = {Scale(28), presetTop, width - Scale(28), presetTop + Scale(36)};
                 int headTop = presetTop + Scale(44);
                 at.expertHeader = {Scale(28), headTop, width - Scale(28), headTop + Scale(26)};
                 at.expertReset = {width - Scale(96), headTop, width - Scale(28), headTop + Scale(24)};
-                for (int i = 0; i < LOUD_PARAMS; ++i) {
+                for (int i = 0; i < LOUD_ROWS; ++i) {
                     int rowTop = headTop + Scale(26) + i * Scale(30);
                     at.expert[i] = {Scale(24), rowTop, width - Scale(24), rowTop + Scale(30)};
                     int center = rowTop + Scale(15);
@@ -10636,28 +10712,17 @@ int g_eqWidth;
 int g_eqHomeTop;  // The panel's top when it opened.
 
 const wchar_t* EqInfoText(int control) {
-    static const wchar_t* params[LOUD_PARAMS] = {
-        L"How long the sound is averaged to judge how loud it is. Short (2-20 ms) reacts to single "
-        L"sounds such as shots, but can pump on deep bass. Long (300 ms and more) follows the overall "
-        L"loudness and sounds calmer. Keep it shorter than the reaction time wants to be fast. "
-        L"For games with sudden loud effects try 10-30 ms.",
-        L"How fast the volume is turned down once something gets too loud. 1-10 ms catches shots "
-        L"almost at once; longer lets the first moment through. Very short values can make loud "
-        L"sounds feel cut off.",
-        L"How slowly the volume comes back up afterwards. 100-300 ms is quick, but quiet background "
-        L"noise may surge; 2-6 s is smooth. If the sound seems to pump up and down, raise it.",
-        L"The most the volume is ever turned down, in dB. 6 dB is about half the amplitude. 12 dB "
-        L"tames loud shots strongly; too much makes everything feel flat.",
-        L"The most quiet parts are raised, in dB. 12 dB helps to hear footsteps, but raises noise "
-        L"too. Set 0 to only turn loud sounds down.",
-        L"The loudness the app is steered to (RMS). Higher, such as -12 dB, is louder overall; lower, "
-        L"such as -24 dB, is quieter and leaves room for peaks. The speaker volume still decides the "
-        L"final loudness.",
-        L"The sound is delayed by this long, so the volume can already be down when a loud sound "
-        L"arrives. 3-6 ms is enough for shots. It adds that delay to the sound (on top of the "
-        L"usual 30 ms). 0 turns it off.",
-        L"Below this level the volume is left as it is, so silence is not raised into hiss. -50 dB "
-        L"suits most. If noise gets louder in quiet moments, raise it towards -40 dB.",
+    static const wchar_t* params[LOUD_ROWS + 1] = {
+        L"How far quiet sounds such as footsteps are raised, in dB. 12-15 dB brings footsteps up "
+        L"clearly; more also raises background noise. 0 only turns loud sounds down.",
+        L"How far loud sounds such as shots and explosions are turned down, in dB. The higher, the "
+        L"closer shots come to the level of footsteps: at 18 dB they are only a little louder, at "
+        L"24 dB about as loud. Their start is caught too, before it reaches you.",
+        L"How fast the volume comes back after a loud sound. 150-250 ms: footsteps right after a "
+        L"volley are heard at once, but it may pump. 1-3 s: smooth, for films and music.",
+        L"Turns the deep bass down by 6 dB and raises the range footsteps are in (around 3.5 kHz) by "
+        L"6 dB, like the footstep mode of gaming headsets. Explosions rumble less, steps and reloads "
+        L"stand out. Works while loudness equalization is on.",
     };
     if (control == EQ_INFO_LOUDMAX) {
         return L"A limiter: it keeps peaks from going over a ceiling without crackling. Turn it on, "
@@ -10690,11 +10755,11 @@ const wchar_t* EqInfoText(int control) {
     if (control == EQ_INFO_LOUDNESS) {
         return L"Keeps this app's volume even: loud sounds are turned down, quiet ones raised. Choose "
                L"a ready-made speed (Comp is made for games: quiet footsteps come up, shots and explosions are cut "
-               L"within milliseconds, and its output queue is the shortest, about 6 ms less delay), or Custom to set every value yourself "
-               L"and save it as a preset for other apps. Only for apps that run through the mixer "
+               L"within milliseconds, and its output queue is the shortest, about 6 ms less delay), or Custom to set how far quiet "
+               L"sounds come up, how far loud ones go down and how fast it recovers, and save it as a preset for other apps. Only for apps that run through the mixer "
                L"(needs VB-CABLE).";
     }
-    if (control >= EQ_INFO_FIRST && control < EQ_INFO_FIRST + LOUD_PARAMS) {
+    if (control >= EQ_INFO_FIRST && control <= EQ_INFO_FOCUS) {
         return params[control - EQ_INFO_FIRST];
     }
     return L"";
@@ -10707,7 +10772,7 @@ void UpdateEqInfoTip(int control) {
         return;
     }
     if (control != EQ_INFO_LOUDMAX && control != EQ_INFO_LOUDNESS && control != EQ_INFO_CHANNELS && control != EQ_INFO_GAIN && control != EQ_INFO_MONITOR &&
-        (control < EQ_INFO_FIRST || control >= EQ_INFO_FIRST + LOUD_PARAMS)) {
+        (control < EQ_INFO_FIRST || control > EQ_INFO_FOCUS)) {
         HideInfoTip();
         return;
     }
@@ -10795,6 +10860,8 @@ int EqControlAt(POINT point) {
                 if (PtInRect(&at.release[i], point)) return EQ_RELEASE_FIRST + i;
             }
             if (PtInRect(&at.infoLoudness, point)) return EQ_INFO_LOUDNESS;
+            if (PtInRect(&at.focusToggle, point)) return EQ_FOCUS_TOGGLE;
+            if (PtInRect(&at.info[LOUD_ROWS], point)) return EQ_INFO_FOCUS;
             if (!g_eq.input && PtInRect(&at.channelsToggle, point)) return EQ_CHANNELS_TOGGLE;
             if (!g_eq.input && PtInRect(&at.infoChannels, point)) return EQ_INFO_CHANNELS;
             for (int i = 0; i < SURROUND_CHANNELS && !g_eq.input; ++i) {
@@ -10803,10 +10870,10 @@ int EqControlAt(POINT point) {
             if (g_eq.loudness.release == 4) {
                 if (PtInRect(&at.expertReset, point)) return EQ_EXPERT_RESET;
                 if (PtInRect(&at.loudPresets, point)) return EQ_LOUD_PRESETS;
-                for (int i = 0; i < LOUD_PARAMS; ++i) {
+                for (int i = 0; i < LOUD_ROWS; ++i) {
                     if (PtInRect(&at.info[i], point)) return EQ_INFO_FIRST + i;
                 }
-                for (int i = 0; i < LOUD_PARAMS; ++i) {
+                for (int i = 0; i < LOUD_ROWS; ++i) {
                     RECT track = at.expert[i];
                     track.left += Scale(150);
                     if (PtInRect(&track, point)) return EQ_EXPERT_FIRST + i;
@@ -11413,6 +11480,10 @@ void DrawEqualizer(HDC dc, const RECT& client) {
                        g_eq.control, EQ_RELEASE_FIRST, control);
         DrawLabel(dc, L"Speed: how fast it reacts and recovers", at.loudCaption, g_smallFont,
                   g_theme.secondaryText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawLabel(dc, L"Footstep focus", at.focusName, g_smallFont, g_theme.text,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawInfoMark(dc, at.info[LOUD_ROWS], g_eq.control == EQ_INFO_FOCUS);
+        DrawEqToggle(dc, g, at.focusToggle, g_eq.loudness.focus, g_eq.control == EQ_FOCUS_TOGGLE);
         if (g_eq.loudness.release == 4) {
             // The picker for saved custom settings, drawn like the equalizer's presets.
             static std::vector<LoudPreset> savedLoud;
@@ -11448,29 +11519,30 @@ void DrawEqualizer(HDC dc, const RECT& client) {
                 DrawLabel(dc, L"\uE70D", chevron, g_symbolFont, IconColor(),
                           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
-            DrawLabel(dc, L"Expert settings", at.expertHeader, g_smallFont, g_theme.secondaryText,
+            DrawLabel(dc, L"Your settings", at.expertHeader, g_smallFont, g_theme.secondaryText,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             DrawSurface(dc, at.expertReset, Radius(10), control,
                         g_eq.control == EQ_EXPERT_RESET ? 1.0f : 0.0f);
             DrawLabel(dc, L"Reset", at.expertReset, g_smallFont, g_theme.text,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            for (int i = 0; i < LOUD_PARAMS; ++i) {
+            for (int i = 0; i < LOUD_ROWS; ++i) {
                 const RECT& line = at.expert[i];
+                int param = LOUD_ROW_PARAM[i];
                 bool active = g_eq.expertDrag == i;
                 bool hover = g_eq.control == EQ_EXPERT_FIRST + i;
                 RECT name{line.left, line.top, line.left + Scale(122), line.bottom};
                 DrawInfoMark(dc, at.info[i], g_eq.control == EQ_INFO_FIRST + i);
-                DrawLabel(dc, LOUD_PARAM[i].name, name, g_smallFont, g_theme.text,
+                DrawLabel(dc, LOUD_ROW_NAME[i], name, g_smallFont, g_theme.text,
                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 float left, right, y;
                 LoudTrack(i, &left, &right, &y);
-                double value = g_eq.loudness.custom[i];
-                float x = left + static_cast<float>(LoudPosition(i, value)) * (right - left);
+                double value = g_eq.loudness.custom[param];
+                float x = left + static_cast<float>(LoudPosition(param, value)) * (right - left);
                 DrawEqHSlider(dc, g, left, right, y, x,
                               active ? ThumbState::Pressed : hover ? ThumbState::Hover
                                                                    : ThumbState::Rest, true);
                 RECT text{line.right - Scale(70), line.top, line.right, line.bottom};
-                DrawLabel(dc, LoudText(i, value), text, g_smallFont,
+                DrawLabel(dc, LoudText(param, value), text, g_smallFont,
                           active || hover ? g_theme.text : g_theme.secondaryText,
                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             }
@@ -11754,11 +11826,12 @@ void SetChannelFromPoint(POINT point) {
 // at most every 100 ms.
 void SetExpertFromPoint(POINT point) {
     int index = g_eq.expertDrag;
-    if (index < 0 || index >= LOUD_PARAMS) return;
+    if (index < 0 || index >= LOUD_ROWS) return;
     float left, right, y;
     LoudTrack(index, &left, &right, &y);
     double t = (point.x - left) / std::max(1.0f, right - left);
-    g_eq.loudness.custom[index] = LoudValueAt(index, t);
+    g_eq.loudness.custom[LOUD_ROW_PARAM[index]] = LoudValueAt(LOUD_ROW_PARAM[index], t);
+    NormalizeLoudCustom(g_eq.loudness.custom);
     ULONGLONG tick = GetTickCount64();
     if (tick - g_eq.expertSaved >= 100) {
         g_eq.expertSaved = tick;
@@ -12023,9 +12096,14 @@ void RunEqualizer(HWND owner, const std::wstring& deviceId, const std::wstring& 
                     SetCapture(panel);
                     SetChannelFromPoint(point);
                 } else if (control == EQ_EXPERT_RESET) {
-                    std::copy(std::begin(LOUD_ULTRA), std::end(LOUD_ULTRA), g_eq.loudness.custom);
+                    // Back to the values of Comp.
+                    std::copy(std::begin(LOUD_MODES[LOUD_COMPETITIVE]), std::end(LOUD_MODES[LOUD_COMPETITIVE]),
+                              g_eq.loudness.custom);
                     SaveEqLoudness();
-                } else if (control >= EQ_EXPERT_FIRST && control < EQ_EXPERT_FIRST + LOUD_PARAMS) {
+                } else if (control == EQ_FOCUS_TOGGLE) {
+                    g_eq.loudness.focus = !g_eq.loudness.focus;
+                    SaveEqLoudness();
+                } else if (control >= EQ_EXPERT_FIRST && control < EQ_EXPERT_FIRST + LOUD_ROWS) {
                     g_eq.expertDrag = control - EQ_EXPERT_FIRST;
                     SetCapture(panel);
                     SetExpertFromPoint(point);
