@@ -24,7 +24,7 @@ One click on the tray icon opens a clean panel with the master volume and a slid
 Send an app to another output, raise it above 100 %, shape its sound, even out the loudness of a game, hear it on
 two outputs at once. Nothing is loaded into the apps. It is one small program (under 1 MB) in plain C++ / Win32.
 
-> **`2.1.0-alpha8`, a test version.** Used daily, but young. Every released state is tagged, see the
+> **`2.1.0-alpha9`, a test version.** Used daily, but young. Every released state is tagged, see the
 > [changelog](CHANGELOG.md).
 
 ## Get it
@@ -51,7 +51,8 @@ To remove it, uninstall in Windows *Settings > Apps* (or exit the portable copy 
 - **Two outputs at once**, with a test sound to line them up
 - **Equalizer** per app and output: Basic (bass, mids, treble), with *Advanced equalizer* on also 5, 10, 15 bands
 - **LoudMax** limiter and **gain** (up to 12 dB) per app or output
-- **Loudness equalization** per app, from *Comp* (made for games) to *Long*
+- **Loudness equalization** per app, from *Comp* (made for games) to *Long*, or *Custom* with three sliders;
+  **footstep focus** brings steps out further
 - **Surround channels**: a volume for each channel of a 5.1/7.1 game, for example to hear footsteps better
 - **Microphone tab**, **volume at startup**, **mute hotkeys**, rename and hide, light/dark theme, **updates** from the settings
 
